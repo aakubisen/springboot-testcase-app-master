@@ -178,27 +178,59 @@ public class GeminiCliService {
 
     public StoryDetails fetchStoryDetails(String storyKey) throws Exception {
         log.info("Fetching story details for {}", storyKey);
+        // Ask Gemini to return a JSON object so we can reliably handle sentences, tables, and mixed formats.
         String prompt = String.format("""
-            Get Jira story %s. Output ONLY in this exact format, no other text before or after:
+            Using your Jira tools, read the full details for Jira story %s.
 
-            TITLE: [story title]
-            DESCRIPTION: [full description]
-            ACCEPTANCE_CRITERIA:
-            - [first criterion]
-            - [second criterion]
-            - [etc.]
+            IMPORTANT: Output ONLY a single JSON object, no markdown, no surrounding text.
+            The JSON MUST have this shape:
 
-            Use actual content from the Jira story. If a section is empty, write "N/A".
+            {
+              "title": "story title as plain text",
+              "description": "full description as plain text",
+              "acceptanceCriteria": [
+                "first criterion as plain text (flatten any table row if needed)",
+                "second criterion",
+                "..."
+              ]
+            }
 
-            IMPORTANT:
-            - If the acceptance criteria in Jira are written as a TABLE or other rich structure,
-              convert each logical rule/row into a plain text bullet under ACCEPTANCE_CRITERIA.
-            - Do NOT output markdown tables in the ACCEPTANCE_CRITERIA section.
-            - Each acceptance criterion must start with "- " so it can be parsed by another program.""", storyKey);
-        String[] out = runGeminiWithStats(prompt);
-        StoryDetails details = parseStoryDetails(out[0]);
-        log.info("Fetched story {}: title='{}'", storyKey, details.getTitle());
-        return details;
+            Rules:
+            - If acceptance criteria are written in Jira as a TABLE or any rich structure,
+              convert each logical rule/row into a plain text string in the acceptanceCriteria array.
+            - Do NOT output markdown tables or headings in the JSON values.
+            - Field names must be exactly: title, description, acceptanceCriteria.
+            - If a section is empty, use "N/A" for title/description and an empty list [] for acceptanceCriteria.
+            """, storyKey);
+
+        // Call Gemini CLI WITHOUT its own JSON envelope, so stdout is exactly the JSON object we asked for.
+        String raw = runGemini(prompt, false);
+        try {
+            String jsonStr = extractJsonFromOutput(raw);
+            if (jsonStr == null || jsonStr.isBlank()) {
+                jsonStr = raw;
+            }
+            JsonNode root = JSON.readTree(jsonStr);
+            StoryDetails d = new StoryDetails();
+            d.setTitle(root.path("title").asText("N/A"));
+            d.setDescription(root.path("description").asText("N/A"));
+            if (root.has("acceptanceCriteria") && root.get("acceptanceCriteria").isArray()) {
+                List<String> ac = new ArrayList<>();
+                for (JsonNode n : root.get("acceptanceCriteria")) {
+                    String v = n.asText().trim();
+                    if (!v.isEmpty()) ac.add(v);
+                }
+                d.setAcceptanceCriteria(ac);
+            }
+            log.info("Fetched story {} via JSON: title='{}', acCount={}", storyKey, d.getTitle(),
+                d.getAcceptanceCriteria() != null ? d.getAcceptanceCriteria().size() : 0);
+            return d;
+        } catch (Exception e) {
+            log.warn("Failed to parse JSON story details, falling back to text parser: {}", e.getMessage());
+            StoryDetails details = parseStoryDetails(raw);
+            log.info("Fetched story {} via text fallback: title='{}'", storyKey, details.getTitle());
+            return details;
+        }
     }
 
     private StoryDetails parseStoryDetails(String text) {
